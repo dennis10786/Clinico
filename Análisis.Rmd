@@ -1,0 +1,659 @@
+---
+title: "R Notebook"
+output: html_notebook
+---
+
+This is an [R Markdown](http://rmarkdown.rstudio.com) Notebook. When you execute code within the notebook, the results appear beneath the code. 
+
+Try executing this chunk by clicking the *Run* button within the chunk or by placing your cursor inside it and pressing *Cmd+Shift+Enter*. 
+
+```{r}
+library(tidyverse)
+library(dplyr)
+library(tidyr)
+library(survival)
+library(survminer)
+library(gtsummary)
+library(stringr)
+library(readr)
+library(lubridate)
+#library(plyr)
+library(broom)
+library(flextable)
+library(forestmodel)
+```
+
+#---Data upload
+```{r}
+clinical <- read.csv("/Users/denniscerrato/Library/CloudStorage/Dropbox/INCan/2025/Pancreas/Clinico/Book7.csv")
+variable_unica <- lapply(clinical, unique)
+```
+
+###---Data cleaning
+```{r}
+# 2. Limpieza general
+clinical_limpio <- clinical %>%
+  # Aplicar funciones a todas las columnas de tipo texto (character)
+  mutate(across(where(is.character), ~ {
+    x <- .
+    # Eliminar espacios en blanco al inicio y al final ("IV " -> "IV")
+    x <- str_trim(x)
+    # Convertir celdas vacías o con espacios a NA real de R
+    x <- ifelse(x == "" | x == " ", NA, x)
+    # Estandarizar "Si", "SI", "Sí" a "Si"
+    # Usamos una expresión regular para detectar variantes de "Si"
+    x <- ifelse(str_detect(x, "(?i)^S[ií]$"), "Si", x)
+    # Estandarizar "No", "NO" y corregir el "So"
+    # (?i) hace que no importe si es mayúscula o minúscula
+    x <- ifelse(str_detect(x, "(?i)^(No|So)$"), "No", x)
+    return(x)
+  }))
+
+# 3. Verificación
+variable_unica <- lapply(clinical_limpio, unique)
+
+write.csv(clinical_limpio, "clinical_limpio.csv")
+```
+
+##---Clinical Limpio
+```{r}
+clinical_limpio1 <- read.csv("/Users/denniscerrato/Library/CloudStorage/Dropbox/INCan/2025/Pancreas/Clinico/clinical_limpio.xlsx - clinical_limpio.csv")
+
+colnames(clinical_limpio1)
+
+# Definir los nombres de tus columnas aquí
+columnas_a_corregir <- c("Fecha.de.diagnostico", "Fecha.de.nacimiento", "FECHA.INICIO", "FECHA.PROGRESION", "FECHA.ULTIMA.CONSULTA", "FECHA.MUERTE") 
+
+# Aplicar la limpieza
+clinical_limpio1 <- clinical_limpio1 %>%
+  mutate(
+    across(
+      all_of(columnas_a_corregir), # Selecciona las columnas de la lista
+      ~ {
+        # 1. Cambiamos puntos y comas por barras
+        paso1 <- str_replace_all(.x, "[.,]", "/")
+        
+        # 2. Convertimos a objeto Date (Formato estándar R: yyyy-mm-dd)
+        paso2 <- dmy(paso1)
+       
+         # 3. (Opcional) Volver a formato texto dd/mm/yyyy
+        # Si prefieres dejarlo como Date para análisis, borra la línea de abajo
+        format(paso2, "%d/%m/%Y")
+      }
+    )
+  )
+```
+
+###---Tabla 1
+```{r}
+colnames(clinical_limpio1)
+
+clinical_limpio1 <- clinical_limpio1 %>%
+  mutate(across(1, as.numeric)) %>%
+  mutate(across(everything(), ~ gsub(",", ".", .)))
+
+clinical_limpio1 <- clinical_limpio1 %>%
+  mutate(across(c(PLAQUETAS.ABS, NA., LEU.ABS, Edad.de.diagnotico, NUMERO.SITIO.METASTASIS, SLP, SG), 
+                ~ as.numeric(gsub(",", ".", .))))
+  
+clinical_limpio3 <- clinical_limpio1 %>% select_( "Edad.de.diagnotico", "Sexo", "Tabaquismo", "DM2", "HAS", "Sobrepeso", "Obesidad", "Segundo.primario", "AHF", "familiares.afectados", "AHF.otra.neoplasia", "VP.BRCA", "BRCA.1_2", "VUS.BRCA", "VUS.BRCA1_2", "Otras.mutaciones.germinales.PAT", "Otras.mutaciones.germinales.vus", "LEUCOCITOS", "NEUTROFILOS", "PLAQUETAS", "CA.19.9", "EC", "AT.HIGADO", "AT.PULMON", "AT.GL.NR", "AT.CARCINOMATOSIS", "AT.OTROS", "ECOG" , "TRATAMIENTO.SISTEMICO.PALIATIVO", "TX.PALIATIVO", "TRATAMIENTO.PALIATIVO", "ESTATUS")
+
+tbl_summary <- clinical_limpio3 %>% tbl_summary()
+tbl_summary
+
+tbl_summary %>% as_gt() %>% gt::gtsave(filename = "Table1.docx")
+
+
+```
+
+###---Mortatlity Date preparation
+```{r}
+clinical_limpio1 <- transform(clinical_limpio1, DATE_ult = ifelse(is.na(FECHA.MUERTE), FECHA.ULTIMA.CONSULTA, FECHA.MUERTE))
+
+clinical_limpio1$DATE_ult
+
+#Change the format from character to date
+clinical_limpio1$DATE_ult <- as.Date(clinical_limpio1$DATE_ult, format = "%d/%m/%Y")
+
+clinical_limpio1$tt_ult
+#Add variable time to follow up in months 
+clinical_limpio1$tt_ult<- as.numeric(as.Date(clinical_limpio1$DATE_ult, format = "%d/%m/%Y"))-
+  as.numeric(as.Date(clinical_limpio1$Fecha.de.diagnostico, format = "%d/%m/%Y"))
+clinical_limpio1$tt_ult
+clinical_limpio1$tt_ult[is.na(clinical_limpio1$tt_ult)] <- 0
+#clinical1 <- clinical1 %>% filter(tt_rec != 0)
+
+clinical_limpio1$ttd_months_ult
+clinical_limpio1$ttd_months_ult<-round(clinical_limpio1$tt_ult/(365.25/12))
+summary(clinical_limpio1$ttd_months_ult)
+mean(clinical_limpio1$ttd_months_ult, na.rm = T)
+sd(clinical_limpio1$ttd_months_ult, na.rm = T)
+
+#tapply(clinical2$ttd_months, clinical2$KMT2D, summary)
+
+```
+
+###---Progression Date preparation
+```{r}
+clinical_limpio1$DATE_ult_rec <- with(clinical_limpio1, 
+  ifelse(!is.na(FECHA.PROGRESION), FECHA.PROGRESION,
+    ifelse(!is.na(FECHA.MUERTE), FECHA.MUERTE, FECHA.ULTIMA.CONSULTA))
+)
+clinical_limpio1$DATE_ult_rec
+
+#Change the format from character to date
+clinical_limpio1$DATE_ult_rec <- as.Date(clinical_limpio1$DATE_ult_rec, format = "%d/%m/%Y")
+
+clinical_limpio1$tt_ult_rec
+#Add variable time to follow up in months 
+clinical_limpio1$tt_ult_rec<- as.numeric(as.Date(clinical_limpio1$DATE_ult_rec, format = "%d/%m/%Y"))-
+  as.numeric(as.Date(clinical_limpio1$Fecha.de.diagnostico, format = "%d/%m/%Y"))
+clinical_limpio1$tt_ult_rec
+clinical_limpio1$tt_ult[is.na(clinical_limpio1$tt_ult_rec)] <- 0
+#clinical1 <- clinical1 %>% filter(tt_rec != 0)
+
+clinical_limpio1$ttd_months_ult_rec
+clinical_limpio1$ttd_months_ult_rec <- round(clinical_limpio1$tt_ult_rec/(365.25/12))
+summary(clinical_limpio1$ttd_months_ult_rec)
+mean(clinical_limpio1$ttd_months_ult_rec, na.rm = T)
+sd(clinical_limpio1$ttd_months_ult_rec, na.rm = T)
+```
+
+###---OS total
+```{r}
+clinical_limpio1 <- clinical_limpio1 %>% mutate(Estado = case_when(
+  ESTATUS == "Perdido" ~ 0,
+  ESTATUS == "Vivo" ~ 0,
+  ESTATUS == "Muerto" ~ 1
+))
+
+clinical_limpio1$todos <- 1
+
+#Fit survival data using the Kaplan-Meier method
+fit <- survfit(Surv(ttd_months_ult, Estado)~ todos, data = clinical_limpio1)
+summary(fit)
+print(fit, print.rmean = TRUE)
+
+
+#Plot
+ggsurvOS <- ggsurvplot(
+  fit,                     
+  data = clinical_limpio1,             
+  risk.table = "abs_pct",
+  fontsize  =  5,
+  pval = T,        
+  pval.coord = c(85,.58),
+  pval.size = 3.5,
+  conf.int = T,          
+  censor = T,
+  xlim = c(0,60),        
+  xlab = "Time (Months)",  
+  ylab="Survival probability",
+  break.time.by = 6,     
+  legend.title = "Patients",
+  legend.labs = c("All"),
+  ggtheme = theme_classic(base_size = 15, base_family = ""), 
+  tables.theme = theme_classic(base_size = 15, base_family = ""),
+  risk.table.y.text.col = T,
+  risk.table.height = 0.25, 
+  risk.table.y.text = T,
+  risk.table.title = "Patietns at risk: n(%)",     
+  ncensor.plot.height = 0.25,
+  conf.int.style = "step", 
+  surv.median.line = "v",  
+  palette = c("#A15438")
+)
+
+ggsurvOS$plot<- ggsurvOS$plot+geom_hline(yintercept=0.5, lty="dotted")
+ggsurvOS
+```
+
+###---OS Tx paliativo
+```{r}
+
+clinical_limpio2 <- clinical_limpio1
+clinical_limpio2$SurvObj <-with(clinical_limpio2,Surv(ttd_months_ult, Estado))
+
+fit<-survfit(SurvObj ~ TRATAMIENTO.PALIATIVO, data = clinical_limpio2, conf.type="log-log")
+summary(fit)
+print(fit, print.rmean = TRUE)
+
+
+#Plot
+ggsurvOS <- ggsurvplot(
+  fit,                     
+  data = clinical_limpio2,             
+  risk.table = "abs_pct",
+  fontsize  =  3,
+  pval = T,        
+  pval.coord = c(55,.88),
+  pval.size = 3.5,
+  conf.int = F,          
+  censor = T,
+  xlim = c(0,60),        
+  xlab = "Time (Months)",  
+  ylab="Survival probability",
+  break.time.by = 6,     
+  legend.title = "Patients",
+  legend.labs = c("FOLFIRINOX", "GEM-NABP", "GEMOX/XELOX/FOLFOX", "MSM", "Other"),
+  ggtheme = theme_classic(base_size = 11, base_family = ""), 
+  tables.theme = theme_classic(base_size = 11, base_family = ""),
+  risk.table.y.text.col = T,
+  risk.table.height = 0.25, 
+  risk.table.y.text = T,
+  risk.table.title = "Patietns at risk: n(%)",     
+  ncensor.plot.height = 0.25,
+  conf.int.style = "step", 
+  surv.median.line = "none",
+  palette = c("#4C4A59", "#1B7F7A", "#0897B4", "red", "#F2CDAC")
+)
+ggsurvOS$plot<- ggsurvOS$plot+geom_hline(yintercept=0.5, lty="dotted")
+ggsurvOS
+
+surv_diff_a <- survdiff(Surv(ttd_months_ult, Estado) ~ TRATAMIENTO.PALIATIVO, data = clinical_limpio2)
+surv_diff_a
+```
+
+###---PFS total
+```{r}
+clinical_limpio2$todos <- 1
+clinical_limpio1$PROGRESION <- as.numeric(clinical_limpio1$PROGRESION )
+
+#Fit survival data using the Kaplan-Meier method
+fit_rec <- survfit(Surv(ttd_months_ult_rec, PROGRESION) ~ todos, data = clinical_limpio1)
+summary(fit)
+print(fit, print.rmean = TRUE)
+
+#Plot
+ggsurvPFS <- ggsurvplot(
+  fit_rec,                     
+  data = clinical_limpio1,             
+  risk.table = "abs_pct",
+  fontsize  =  3,
+  pval = T,        
+  pval.coord = c(85,.58),
+  pval.size = 3.5,
+  conf.int = T,          
+  censor = T,
+  xlim = c(0,60),        
+  xlab = "Time (Months)",  
+  ylab="Progression probability",
+  break.time.by = 6,     
+  legend.title = "Patients",
+  legend.labs = c("All"),
+  ggtheme = theme_classic(base_size = 15, base_family = ""), 
+  tables.theme = theme_classic(base_size = 15, base_family = ""),
+  risk.table.y.text.col = T,
+  risk.table.height = 0.25, 
+  risk.table.y.text = T,
+  risk.table.title = "Patietns at risk: n(%)",     
+  ncensor.plot.height = 0.25,
+  conf.int.style = "step", 
+  surv.median.line = "none"  
+)
+ggsurvPFS$plot<- ggsurvPFS$plot+geom_hline(yintercept=0.5, lty="dotted")
+ggsurvPFS
+```
+
+###---PFS Tx paliativo
+```{r}
+clinical_limpio2 <- clinical_limpio1 %>% filter(TRATAMIENTO.PALIATIVO != "MSM")
+clinical_limpio2$SurvObj <-with(clinical_limpio2,Surv(ttd_months_ult_rec, PROGRESION))
+
+fit_PFS_Tx<-survfit(SurvObj ~ TRATAMIENTO.PALIATIVO, data = clinical_limpio2, conf.type="log-log")
+summary(fit_PFS_Tx)
+print(fit_PFS_Tx, print.rmean = TRUE)
+
+
+#Plot
+ggsurv_PFS_Tx <- ggsurvplot(
+  fit_PFS_Tx,                     
+  data = clinical_limpio2,             
+  risk.table = "abs_pct",
+  fontsize  =  3,
+  pval = T,        
+  pval.coord = c(55,.88),
+  pval.size = 3.5,
+  conf.int = F,          
+  censor = T,
+  xlim = c(0,60),        
+  xlab = "Time (Months)",  
+  ylab="Progression probability",
+  break.time.by = 6,     
+  legend.title = "Patients",
+  legend.labs = c("FOLFIRINOX", "GEM-NABP", "GEMOX/XELOX/FOLFOX", "Other"),
+  ggtheme = theme_classic(base_size = 11, base_family = ""), 
+  tables.theme = theme_classic(base_size = 11, base_family = ""),
+  risk.table.y.text.col = T,
+  risk.table.height = 0.25, 
+  risk.table.y.text = T,
+  risk.table.title = "Patietns at risk per time: n(%)",     
+  ncensor.plot.height = 0.25,
+  conf.int.style = "step", 
+  surv.median.line = "none",
+  palette = c("#193C40", "#2E5902", "#F29472", "#BF4D34")
+)
+ggsurv_PFS_Tx$plot<- ggsurv_PFS_Tx$plot+geom_hline(yintercept=0.5, lty="dotted")
+ggsurv_PFS_Tx
+
+surv_diff_b <- survdiff(Surv(ttd_months_ult, ESTATUS) ~ TRATAMIENTO.PALIATIVO, data = clinical_limpio1)
+surv_diff_b
+```
+
+##---Filtrado para claudinas
+```{r}
+clinical_filtrado <- clinical_limpio1 %>%
+  mutate(Fecha.de.diagnostico = dmy(Fecha.de.diagnostico)) %>%
+  filter(Fecha.de.diagnostico >= as.Date("2019-01-01") & 
+         Fecha.de.diagnostico <= as.Date("2025-12-31"))
+
+# 3. Ver los resultados
+head(clinical_filtrado)
+
+```
+
+##--- filtrado con seguimiento mayor a 6 meses
+```{r}
+clinical_limpio1 <- transform(clinical_filtrado, DATE_ult = ifelse(is.na(FECHA.MUERTE), FECHA.ULTIMA.CONSULTA, FECHA.MUERTE))
+
+clinical_limpio1$DATE_ult
+
+#Change the format from character to date
+clinical_limpio1$DATE_ult <- as.Date(clinical_limpio1$DATE_ult, format = "%d/%m/%Y")
+
+clinical_limpio1$tt_ult
+#Add variable time to follow up in months 
+clinical_limpio1$tt_ult<- as.numeric(as.Date(clinical_limpio1$DATE_ult, format = "%d/%m/%Y"))-
+  as.numeric(as.Date(clinical_limpio1$Fecha.de.diagnostico, format = "%d/%m/%Y"))
+clinical_limpio1$tt_ult
+clinical_limpio1$tt_ult[is.na(clinical_limpio1$tt_ult)] <- 0
+#clinical1 <- clinical1 %>% filter(tt_rec != 0)
+
+clinical_limpio1$ttd_months_ult
+clinical_limpio1$ttd_months_ult<-round(clinical_limpio1$tt_ult/(365.25/12))
+summary(clinical_limpio1$ttd_months_ult)
+mean(clinical_limpio1$ttd_months_ult, na.rm = T)
+sd(clinical_limpio1$ttd_months_ult, na.rm = T)
+
+clinical_filtrado1 <- clinical_limpio1 %>% filter(ttd_months_ult > 0)
+
+write.csv(clinical_filtrado1, "Base_datos_claudina_pancreas.csv")
+
+set.seed(254) 
+clinical_muestra <- clinical_filtrado1 %>%
+  slice_sample(n = 130)
+
+write.csv(clinical_muestra, "Base_datos_aleatoria_claudina_pancreas.csv")
+```
+
+##---Univariado OS
+```{r}
+colnames(clinical_limpio1)
+
+clinical_limpio1 <- clinical_limpio1 %>% rename("NEUTROFILE.ABS" = "NA.")
+
+clinical_limpio1 <- clinical_limpio1 %>% rename("Id_Px" = "X")
+variable_unica <- lapply(clinical_limpio1, unique)
+
+
+variables_a_estudiar <- c("Sexo", "Edad.de.diagnotico", "Tabaquismo", "DM2", "HAS", "Sobrepeso", "Obesidad","Segundo.primario", "AHF", "AHF.otra.neoplasia", "BRCA.1_2", "VUS.BRCA1_2", "Otras.mutaciones.germinales.vus", "LEUCOCITOS", "NEUTROFILOS", "PLAQUETAS", "CA.19.9", "AT.HIGADO", "AT.PULMON", "AT.GL.NR", "AT.CARCINOMATOSIS", "AT.OTROS", "ECOG")
+
+clinical_limpio1$CA.19.9 <- factor(clinical_limpio1$CA.19.9)
+clinical_limpio1$CA.19.9 <- relevel(clinical_limpio1$CA.19.9, ref = "Normal")
+
+clinical_limpio1$BRCA.1_2 <- factor(clinical_limpio1$BRCA.1_2)
+clinical_limpio1$BRCA.1_2 <- relevel(clinical_limpio1$BRCA.1_2, ref = "No")
+
+clinical_limpio1$VUS.BRCA1_2 <- factor(clinical_limpio1$VUS.BRCA1_2)
+clinical_limpio1$VUS.BRCA1_2 <- relevel(clinical_limpio1$VUS.BRCA1_2, ref = "No")
+
+clinical_limpio1$Estado <- as.factor(clinical_limpio1$Estado)
+covariates <- variables_a_estudiar
+
+univ_formulas <- sapply(covariates,
+                        function(x) as.formula(paste('Surv(ttd_months_ult, Estado) ~ ', x)))
+                    
+    
+univ_models <- lapply(univ_formulas, function(x){
+  coxph(x, data = clinical_limpio1, id = Id_Px)
+})
+
+univ_results_list <- lapply(univ_models, function(x){
+  # tidy(exponentiate = TRUE) calcula el HR y sus intervalos automáticamente
+  res <- tidy(x, exponentiate = TRUE, conf.int = TRUE)
+  
+  # Formateamos la columna de HR (95% CI) como tú la querías
+  res <- res %>%
+    mutate(
+      beta = signif(estimate, 2),
+      HR_CI = paste0(signif(estimate, 2), " (", 
+                     signif(conf.low, 2), "-", 
+                     signif(conf.high, 2), ")"),
+      p.value = signif(p.value, 2),
+      wald.test = signif(statistic, 2)
+    ) %>%
+    select(term, beta, HR_CI, wald.test, p.value)
+  
+  return(res)
+})
+
+# 3. Unir todo en una sola tabla final sin errores de filas
+univ_results_final <- bind_rows(univ_results_list)
+
+# Ver resultado
+print(univ_results_final)
+
+# 1. Asegúrate de que los modelos se guarden correctamente como objetos
+univ_models <- lapply(univ_formulas, function(f) {
+  m <- coxph(as.formula(f), data = clinical_limpio1, id = Id_Px)
+  
+  # ESTE ES EL TRUCO: Guardar la fórmula real dentro del modelo
+  m$formula <- as.formula(f) 
+  m$call$formula <- as.formula(f)
+  
+  return(m)
+})
+
+lista_tablas <- lapply(univ_models, tbl_regression, exponentiate = TRUE)
+
+tabla_final <- tbl_stack(lista_tablas)
+tabla_final
+# 4. Apilar y exportar
+tabla_final <- tbl_stack(lista_tablas)
+tabla_final
+
+tabla_final %>%
+  as_flex_table() %>%
+  font(fontname = "Times New Roman", part = "all") %>% # Fuente estándar de revistas
+  fontsize(size = 10, part = "all") %>%               # Tamaño de letra
+  autofit() %>%                                       # Ajusta el ancho a las columnas
+  save_as_docx(path = "Tabla1_Cox_Final.docx")
+
+```
+
+
+##---Multivariado OS
+```{r}
+clinical_plot <- clinical_limpio1 %>% dplyr::rename(
+  "BRCA pathogenic variants" = "BRCA.1_2", 
+  "BRCA VUS" = "VUS.BRCA1_2",
+  "Other VUS" = "Otras.mutaciones.germinales.vus",
+  "CA 19-9" = "CA.19.9",
+  "Liver metastasis" = "AT.HIGADO",
+  "Lung metastasis" = "AT.PULMON",
+  "Regional node metastasis" = "AT.GL.NR",
+  "Carcinomatosis" = "AT.CARCINOMATOSIS",
+  "Metastasis to other organs" = "AT.OTROS"
+  )
+
+multiv_fit <- coxph(Surv(ttd_months_ult, Estado) ~
+                        `BRCA pathogenic variants` +
+                      `BRCA VUS` +
+                      `Other VUS` +
+                      `CA 19-9` +
+                      `Liver metastasis` +
+                      `Lung metastasis` +
+                      `Regional node metastasis` +
+                      `Carcinomatosis` +
+                      `Metastasis to other organs`,
+                      data = clinical_plot, 
+                      id = Id_Px)
+
+# Crear el gráfico
+
+# Definimos los paneles personalizados
+paneles_personalizados <- list(
+  list(width = 0.05, display = "stat", align = "left", heading = ""), # Espacio inicial
+  list(width = 0.20, display = "variable", heading = "Variable"),
+  list(width = 0.15, display = "level", heading = "Nivel"),
+  list(width = 0.35, item = "forest", heading = "Hazard Ratio (95% CI)", band = TRUE), # Columna ancha
+  list(width = 0.15, display = "coefficient", heading = "HR (95% CI)"),
+  list(width = 0.10, display = "p", heading = "p-value") # Aquí cambiamos "p" por "p-value"
+)
+
+p <- forest_model(multiv_fit)
+
+ggsave(
+  filename = "Forest_Plot_Multivariado.png", 
+  plot = p, 
+  width = 8,       # Ancho en pulgadas
+  height = 8,       # Alto en pulgadas
+  dpi = 300,        # Resolución de publicación
+  bg = "white"      # Fondo blanco para evitar transparencias
+)
+```
+
+##---Univariado PFS
+```{r}
+colnames(clinical_limpio2)
+
+clinical_limpio1 <- clinical_limpio2 %>% rename("NEUTROFILE.ABS" = "NA.")
+
+clinical_limpio1 <- clinical_limpio2 %>% rename("Id_Px" = "X")
+variable_unica <- lapply(clinical_limpio2, unique)
+
+
+variables_a_estudiar <- c("Sexo", "Edad.de.diagnotico", "Tabaquismo", "DM2", "HAS", "Sobrepeso", "Obesidad","Segundo.primario", "AHF", "AHF.otra.neoplasia", "BRCA.1_2", "VUS.BRCA1_2", "Otras.mutaciones.germinales.vus", "LEUCOCITOS", "NEUTROFILOS", "PLAQUETAS", "CA.19.9", "AT.HIGADO", "AT.PULMON", "AT.GL.NR", "AT.CARCINOMATOSIS", "AT.OTROS", "ECOG")
+
+clinical_limpio2$CA.19.9 <- factor(clinical_limpio2$CA.19.9)
+clinical_limpio2$CA.19.9 <- relevel(clinical_limpio2$CA.19.9, ref = "Normal")
+
+clinical_limpio2$BRCA.1_2 <- factor(clinical_limpio2$BRCA.1_2)
+clinical_limpio2$BRCA.1_2 <- relevel(clinical_limpio2$BRCA.1_2, ref = "No")
+
+clinical_limpio2$VUS.BRCA1_2 <- factor(clinical_limpio2$VUS.BRCA1_2)
+clinical_limpio2$VUS.BRCA1_2 <- relevel(clinical_limpio2$VUS.BRCA1_2, ref = "No")
+
+clinical_limpio2$Estado <- as.factor(clinical_limpio2$Estado)
+covariates <- variables_a_estudiar
+
+univ_formulas <- sapply(covariates,
+                        function(x) as.formula(paste('Surv(ttd_months_ult, Estado) ~ ', x)))
+                    
+    
+univ_models <- lapply(univ_formulas, function(x){
+  coxph(x, data = clinical_limpio2, id = Id_Px)
+})
+
+univ_results_list <- lapply(univ_models, function(x){
+  # tidy(exponentiate = TRUE) calcula el HR y sus intervalos automáticamente
+  res <- tidy(x, exponentiate = TRUE, conf.int = TRUE)
+  
+  # Formateamos la columna de HR (95% CI) como tú la querías
+  res <- res %>%
+    mutate(
+      beta = signif(estimate, 2),
+      HR_CI = paste0(signif(estimate, 2), " (", 
+                     signif(conf.low, 2), "-", 
+                     signif(conf.high, 2), ")"),
+      p.value = signif(p.value, 2),
+      wald.test = signif(statistic, 2)
+    ) %>%
+    select(term, beta, HR_CI, wald.test, p.value)
+  
+  return(res)
+})
+
+# 3. Unir todo en una sola tabla final sin errores de filas
+univ_results_final <- bind_rows(univ_results_list)
+
+# Ver resultado
+print(univ_results_final)
+
+# 1. Asegúrate de que los modelos se guarden correctamente como objetos
+univ_models <- lapply(univ_formulas, function(f) {
+  m <- coxph(as.formula(f), data = clinical_limpio2, id = Id_Px)
+  
+  # ESTE ES EL TRUCO: Guardar la fórmula real dentro del modelo
+  m$formula <- as.formula(f) 
+  m$call$formula <- as.formula(f)
+  
+  return(m)
+})
+
+lista_tablas_PFS <- lapply(univ_models, tbl_regression, exponentiate = TRUE)
+
+# 4. Apilar y exportar
+tabla_final_PFS <- tbl_stack(lista_tablas)
+tabla_final_PFS
+
+tabla_final_PFS %>%
+  as_flex_table() %>%
+  font(fontname = "Times New Roman", part = "all") %>% # Fuente estándar de revistas
+  fontsize(size = 10, part = "all") %>%               # Tamaño de letra
+  autofit() %>%                                       # Ajusta el ancho a las columnas
+  save_as_docx(path = "Tabla1_Cox_Final_PFS.docx")
+
+```
+
+##---Multivariado PFS
+```{r}
+clinical_plot <- clinical_limpio1 %>% dplyr::rename(
+  "BRCA pathogenic variants" = "BRCA.1_2", 
+  "BRCA VUS" = "VUS.BRCA1_2",
+  "Other VUS" = "Otras.mutaciones.germinales.vus",
+  "CA 19-9" = "CA.19.9",
+  "Liver metastasis" = "AT.HIGADO",
+  "Lung metastasis" = "AT.PULMON",
+  "Regional node metastasis" = "AT.GL.NR",
+  "Carcinomatosis" = "AT.CARCINOMATOSIS",
+  "Metastasis to other organs" = "AT.OTROS"
+  )
+
+multiv_fit <- coxph(Surv(ttd_months_ult, Estado) ~
+                        `BRCA pathogenic variants` +
+                      `BRCA VUS` +
+                      `Other VUS` +
+                      `CA 19-9` +
+                      `Liver metastasis` +
+                      `Lung metastasis` +
+                      `Regional node metastasis` +
+                      `Carcinomatosis` +
+                      `Metastasis to other organs`,
+                      data = clinical_plot, 
+                      id = Id_Px)
+
+# Crear el gráfico
+
+# Definimos los paneles personalizados
+paneles_personalizados <- list(
+  list(width = 0.05, display = "stat", align = "left", heading = ""), # Espacio inicial
+  list(width = 0.20, display = "variable", heading = "Variable"),
+  list(width = 0.15, display = "level", heading = "Nivel"),
+  list(width = 0.35, item = "forest", heading = "Hazard Ratio (95% CI)", band = TRUE), # Columna ancha
+  list(width = 0.15, display = "coefficient", heading = "HR (95% CI)"),
+  list(width = 0.10, display = "p", heading = "p-value") # Aquí cambiamos "p" por "p-value"
+)
+
+p <- forest_model(multiv_fit)
+
+ggsave(
+  filename = "Forest_Plot_Multivariado.png", 
+  plot = p, 
+  width = 8,       # Ancho en pulgadas
+  height = 8,       # Alto en pulgadas
+  dpi = 300,        # Resolución de publicación
+  bg = "white"      # Fondo blanco para evitar transparencias
+)
+```
+
